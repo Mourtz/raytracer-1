@@ -22,6 +22,77 @@
         if (orig) orig.apply(console, arguments);
       };
     });
+    // Off-thread WebGPU compute pipeline pre-warmer:
+    // wgpu 29 calls GPUDevice.createComputePipeline() synchronously, which runs on Chrome's
+    // GPU main thread and can trip the GPU watchdog (~15-20s) on a cold NVIDIA cache.
+    // Pre-warming the exact (module, layout, entryPoint) via createComputePipelineAsync()
+    // compiles on Dawn's background worker thread pool and holds the compiled pipeline in
+    // Dawn's cache so wgpu's subsequent createComputePipeline() finishes in <1 ms.
+    (function () {
+      let gpuDevice = null;
+      const layouts = new Map();
+      const modules = new Map();
+      let activeKey = null;
+      let activeState = 'idle'; // 'idle' | 'pending' | 'done'
+      let heldPipeline = null;
+
+      if (typeof GPUAdapter !== 'undefined' && GPUAdapter.prototype && GPUAdapter.prototype.requestDevice) {
+        const origReq = GPUAdapter.prototype.requestDevice;
+        GPUAdapter.prototype.requestDevice = async function (...args) {
+          const dev = await origReq.apply(this, args);
+          if (!gpuDevice && dev && typeof dev.createComputePipelineAsync === 'function') {
+            gpuDevice = dev;
+            const origPL = dev.createPipelineLayout.bind(dev);
+            dev.createPipelineLayout = (desc) => {
+              const pl = origPL(desc);
+              if (desc && desc.label) layouts.set(desc.label, pl);
+              return pl;
+            };
+            const origSM = dev.createShaderModule.bind(dev);
+            dev.createShaderModule = (desc) => {
+              const sm = origSM(desc);
+              if (desc && desc.label) modules.set(desc.label, sm);
+              return sm;
+            };
+          }
+          return dev;
+        };
+      }
+
+      window.__rtPrewarmPipelineStep = function (moduleLabel, layoutLabel, entryPoint) {
+        if (!gpuDevice) return 'ready';
+        const key = moduleLabel + '|' + layoutLabel + '|' + entryPoint;
+        if (activeKey === key) {
+          if (activeState === 'pending') return 'pending';
+          // Resolved: let wgpu call createComputePipeline() now while heldPipeline keeps it cached.
+          activeKey = null;
+          activeState = 'idle';
+          return 'ready';
+        }
+        const mod = modules.get(moduleLabel);
+        const layout = layouts.get(layoutLabel);
+        if (!mod || !layout) return 'ready';
+        heldPipeline = null;
+        activeKey = key;
+        activeState = 'pending';
+        gpuDevice.createComputePipelineAsync({
+          label: 'prewarm_' + entryPoint,
+          layout,
+          compute: { module: mod, entryPoint },
+        }).then((pipe) => {
+          if (activeKey === key) {
+            heldPipeline = pipe;
+            activeState = 'done';
+          }
+        }).catch((err) => {
+          console.warn('[WebGPU Prewarm] fallback for', entryPoint, err);
+          if (activeKey === key) {
+            activeState = 'done';
+          }
+        });
+        return 'pending';
+      };
+    })();
   </script>
   <style>
     * {
@@ -901,8 +972,79 @@ git add .gitattributes *.wasm && git commit -m "Deploy raw WASM" && git push</pr
         );
       }
     });
+    // Off-thread WebGPU compute pipeline pre-warmer:
+    // wgpu 29 calls GPUDevice.createComputePipeline() synchronously, which runs on Chrome's
+    // GPU main thread and can trip the GPU watchdog (~15-20s) on a cold NVIDIA cache.
+    // Pre-warming the exact (module, layout, entryPoint) via createComputePipelineAsync()
+    // compiles on Dawn's background worker thread pool and holds the compiled pipeline in
+    // Dawn's cache so wgpu's subsequent createComputePipeline() finishes in <1 ms.
+    (function () {
+      let gpuDevice = null;
+      const layouts = new Map();
+      const modules = new Map();
+      let activeKey = null;
+      let activeState = 'idle'; // 'idle' | 'pending' | 'done'
+      let heldPipeline = null;
+
+      if (typeof GPUAdapter !== 'undefined' && GPUAdapter.prototype && GPUAdapter.prototype.requestDevice) {
+        const origReq = GPUAdapter.prototype.requestDevice;
+        GPUAdapter.prototype.requestDevice = async function (...args) {
+          const dev = await origReq.apply(this, args);
+          if (!gpuDevice && dev && typeof dev.createComputePipelineAsync === 'function') {
+            gpuDevice = dev;
+            const origPL = dev.createPipelineLayout.bind(dev);
+            dev.createPipelineLayout = (desc) => {
+              const pl = origPL(desc);
+              if (desc && desc.label) layouts.set(desc.label, pl);
+              return pl;
+            };
+            const origSM = dev.createShaderModule.bind(dev);
+            dev.createShaderModule = (desc) => {
+              const sm = origSM(desc);
+              if (desc && desc.label) modules.set(desc.label, sm);
+              return sm;
+            };
+          }
+          return dev;
+        };
+      }
+
+      window.__rtPrewarmPipelineStep = function (moduleLabel, layoutLabel, entryPoint) {
+        if (!gpuDevice) return 'ready';
+        const key = moduleLabel + '|' + layoutLabel + '|' + entryPoint;
+        if (activeKey === key) {
+          if (activeState === 'pending') return 'pending';
+          // Resolved: let wgpu call createComputePipeline() now while heldPipeline keeps it cached.
+          activeKey = null;
+          activeState = 'idle';
+          return 'ready';
+        }
+        const mod = modules.get(moduleLabel);
+        const layout = layouts.get(layoutLabel);
+        if (!mod || !layout) return 'ready';
+        heldPipeline = null;
+        activeKey = key;
+        activeState = 'pending';
+        gpuDevice.createComputePipelineAsync({
+          label: 'prewarm_' + entryPoint,
+          layout,
+          compute: { module: mod, entryPoint },
+        }).then((pipe) => {
+          if (activeKey === key) {
+            heldPipeline = pipe;
+            activeState = 'done';
+          }
+        }).catch((err) => {
+          console.warn('[WebGPU Prewarm] fallback for', entryPoint, err);
+          if (activeKey === key) {
+            activeState = 'done';
+          }
+        });
+        return 'pending';
+      };
+    })();
   </script>
-<link rel="modulepreload" href="./raytracer-1-f8a1bc9704cd02c2.js" crossorigin="anonymous" integrity="sha384-iw2xhRqFX2Thg3xEP1Jitks8flVPtugT8SeBptKTkv2OMKS33+nbBZhn5hquhBlZ"><link rel="preload" href="./raytracer-1-a16959fe3efc20e6_bg.wasm" crossorigin="anonymous" integrity="sha384-uBv0VtLCkBnon+P49iK/rbUE3lmksl7BVVHgdY8Q3ZTZaOGJx6aXdtp76tJ+FWlv" as="fetch" type="application/wasm"></head>
+<link rel="modulepreload" href="./raytracer-1-8f71b26ef8332a59.js" crossorigin="anonymous" integrity="sha384-OLcJFUA0uwfYhOEP16wWrl2F2hkWaux+YL94d5YLymmawk+XHrw6l1liws7nnaPf"><link rel="preload" href="./raytracer-1-f14ce420df64c4df_bg.wasm" crossorigin="anonymous" integrity="sha384-qGBHoQGiJ6zgeJCGj9Ah2vgQIcXZI1MU05C8oYiAenMj8iDj94LTFSVEFWQjhsck" as="fetch" type="application/wasm"></head>
 
 <body>
   <div id="loading">
@@ -917,8 +1059,8 @@ git add .gitattributes *.wasm && git commit -m "Deploy raw WASM" && git push</pr
   <!-- trunk replaces this link with the compiled WASM module (optimized with wasm-opt for speed & SIMD vectorization) -->
   
 <script type="module">
-import init, * as bindings from './raytracer-1-f8a1bc9704cd02c2.js';
-const wasm = await init({ module_or_path: './raytracer-1-a16959fe3efc20e6_bg.wasm' });
+import init, * as bindings from './raytracer-1-8f71b26ef8332a59.js';
+const wasm = await init({ module_or_path: './raytracer-1-f14ce420df64c4df_bg.wasm' });
 
 
 window.wasmBindings = bindings;
